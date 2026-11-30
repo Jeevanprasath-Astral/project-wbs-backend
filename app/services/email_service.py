@@ -376,28 +376,10 @@ def send_report_email(
 
         {note_block}
 
-        <!-- Colour legend -->
-        <div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;
-                    padding:16px 20px;margin-bottom:24px;">
-          <p style="font-size:12px;font-weight:600;color:#475569;margin:0 0 10px;
-                    text-transform:uppercase;letter-spacing:0.05em;">Colour Guide</p>
-          <table cellpadding="0" cellspacing="0">
-            {"".join(
-              f'<tr><td style="width:14px;height:14px;background:#{hx};border-radius:3px;border:1px solid #ddd;"></td>'
-              f'<td style="font-size:12px;color:#475569;padding:2px 10px 2px 8px;">{lbl}</td></tr>'
-              for lbl, hx in [
-                ("Billable",         "E2EFDA"),("Non-Billable","FCE4D6"),("Training","DAE8FC"),
-                ("No Work / R&D",    "F2F2F2"),("Holiday",     "FFF2CC"),("Leave",   "EDD9F7"),
-                ("Hours &lt; 7h/day","FFCCCC"),("Hours ≥ 7h/day","C6EFCE"),
-              ]
-            )}
-          </table>
-        </div>
-
         <p style="font-size:13px;color:#475569;line-height:1.6;margin:0 0 24px;">
           Please find the detailed <strong>{report_name}</strong> attached as an Excel file.
           The workbook contains a <em>Summary</em> sheet with totals by work type and a
-          <em>Time Log</em> sheet with colour-coded day-by-day entries.
+          <em>Time Log</em> sheet with day-by-day entries.
         </p>
 
         <div style="background:#fef9ec;border:1px solid #fde68a;border-radius:8px;
