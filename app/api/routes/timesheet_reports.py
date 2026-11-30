@@ -103,7 +103,9 @@ def _resolve_range(start_date: Optional[str] = None, end_date: Optional[str] = N
 # actual output order/selection is driven by the `columns` query param.
 REPORT_FIELDS = {
     "individual_time": [("date", "Date"), ("project", "Project"),
-                         ("billable", "Billable / Non-Billable"), ("hours", "Number of Hours")],
+                         ("milestone", "Milestone"), ("task", "Task"), ("description", "Description"),
+                         ("billable", "Billable / Non-Billable"), ("hours", "Number of Hours"),
+                         ("notes", "Notes")],
     "leave": [("employee", "Employee Name"), ("leave_reason", "Leave Reason"),
               ("leave_start_date", "Leave Start Date"), ("leave_end_date", "Leave End Date"),
               ("leave_days", "Leave Days")],
