@@ -273,9 +273,11 @@ def _build_individual_time_xlsx(
 
     total_work_hours = sum(work_hrs.values())
     total_period_days = (end - start).days + 1
-    work_dates_set = {r["date"] for r in all_rows
-                      if r["row_type"] not in ("Holiday", "Leave", "Permission")}
-    avg_hours = round(total_work_hours / len(work_dates_set), 1) if work_dates_set else 0.0
+    # Count working days per employee (user_id, date) — dividing combined hours
+    # of several people by distinct dates inflated the average (e.g. 15.7h/day).
+    work_days_set = {(r.get("user_id"), r["date"]) for r in all_rows
+                     if r["row_type"] not in ("Holiday", "Leave", "Permission")}
+    avg_hours = round(total_work_hours / len(work_days_set), 1) if work_days_set else 0.0
 
     TYPE_COLOR_SUM = {
         "Billable Work":      "E2EFDA", "Non-Billable Work": "FCE4D6",
@@ -342,6 +344,14 @@ def _build_individual_time_xlsx(
         ws_sum.column_dimensions[col_letter].width = w
 
     # ── Sheet 2: Time Log ─────────────────────────────────────────────────────
+    # Multi-employee report → prepend an "Employee" column so rows from
+    # different people on the same date are distinguishable.
+    if any(r.get("employee") for r in all_rows):
+        headers = ["Employee"] + list(headers)
+        keys = ["employee"] + list(keys)
+        all_rows = [{**r, "values": [r.get("employee") or "—"] + list(r["values"])}
+                    for r in all_rows]
+
     ws = wb.create_sheet("Time Log")
     ncols = len(headers)
     last_col = chr(ord("A") + ncols - 1)
@@ -401,7 +411,7 @@ def _build_individual_time_xlsx(
         ws.cell(5, 1).value = "No records for the selected filters."
         ws.cell(5, 1).font = Font(italic=True, size=9, color="999999", name="Calibri")
 
-    col_widths = {"date": 14, "project": 24, "milestone": 22, "task": 22,
+    col_widths = {"employee": 22, "date": 14, "project": 24, "milestone": 22, "task": 22,
                   "description": 30, "billable": 20, "hours": 14, "notes": 28}
     for i, k in enumerate(keys):
         ws.column_dimensions[chr(ord("A") + i)].width = col_widths.get(k, 20)
@@ -415,6 +425,20 @@ def _period_label(start, end):
 
 
 # ── 1. Individual Time Report ─────────────────────────────────────────────────
+
+def _report_employee_name(db: Session, user_id: Optional[int], user_ids: Optional[str]) -> str:
+    """Display name for the report header: one name, 'Multiple Employees', or ''."""
+    if user_ids:
+        ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if len(ids) == 1:
+            emp = db.query(User).filter_by(id=ids[0]).first()
+            return emp.name if emp else ""
+        return "Multiple Employees" if len(ids) > 1 else ""
+    if user_id:
+        emp = db.query(User).filter_by(id=user_id).first()
+        return emp.name if emp else ""
+    return ""
+
 
 def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
                                    user_id: Optional[int], project_id: Optional[int],
@@ -445,11 +469,33 @@ def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
 
     proj_names = _project_names(db, (w.project_id for w in entries))
 
-    # Pre-compute daily totals to drive hours-cell colouring
+    # Holiday dates — needed up front so redundant 0h "No Work" entries logged
+    # on a holiday/weekend can be dropped (the Holiday row already covers them;
+    # keeping both made every such date appear twice).
+    hq = db.query(Holiday).filter(Holiday.date >= start, Holiday.date <= end)
+    if project_id:
+        hq = hq.filter((Holiday.project_id == project_id) | (Holiday.project_id == None))
+    else:
+        hq = hq.filter(Holiday.project_id == None)
+    holidays = hq.all()
+    holiday_date_set = {h.date for h in holidays}
+    entries = [w for w in entries
+               if not (w.date in holiday_date_set and not (w.hours_spent or 0))]
+
+    # Which employees does this report cover? When it spans more than one,
+    # rows are tagged with the employee name (an "Employee" column is added
+    # by the xlsx builder) — otherwise rows from different people on the
+    # same date look like duplicated dates.
+    report_uids = sorted(set(_uid_list) if _uid_list else {w.user_id for w in entries})
+    multi_employee = len(report_uids) > 1
+    emp_names = _user_names(db, report_uids) if multi_employee else {}
+
+    # Pre-compute daily totals PER EMPLOYEE to drive hours-cell colouring
+    # (previously summed across everyone, so 3 people × 8h showed as 24h/day).
     from collections import defaultdict
     day_totals: dict = defaultdict(float)
     for w in entries:
-        day_totals[w.date] = day_totals[w.date] + (w.hours_spent or 0)
+        day_totals[(w.user_id, w.date)] += (w.hours_spent or 0)
 
     # Batch milestone/task lookups
     cm_ids = {w.custom_milestone_id for w in entries if w.custom_milestone_id}
@@ -490,36 +536,39 @@ def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
         }
         all_rows.append({
             "date":            w.date,
+            "user_id":         w.user_id,
+            "employee":        emp_names.get(w.user_id, "—") if multi_employee else None,
             "values":          [val_map.get(k, "—") for k in keys],
             "row_type":        wtype,
             "entry_hours":     w.hours_spent or 0,
-            "day_total_hours": day_totals[w.date],
+            "day_total_hours": day_totals[(w.user_id, w.date)],
         })
 
     # ── Holiday rows (global + project-specific) ───────────────────────────────
-    hq = db.query(Holiday).filter(Holiday.date >= start, Holiday.date <= end)
-    if project_id:
-        hq = hq.filter((Holiday.project_id == project_id) | (Holiday.project_id == None))
-    else:
-        hq = hq.filter(Holiday.project_id == None)
-    for h in hq.all():
-        val_map = {
-            "date":        str(h.date),
-            "project":     "🏖️ Public Holiday",
-            "milestone":   "—",
-            "task":        "—",
-            "description": h.name or "Holiday",
-            "billable":    "Holiday",
-            "hours":       "—",
-            "notes":       "Public Holiday",
-        }
-        all_rows.append({
-            "date":            h.date,
-            "values":          [val_map.get(k, "—") for k in keys],
-            "row_type":        "Holiday",
-            "entry_hours":     0,
-            "day_total_hours": 0,
-        })
+    # One row per date for a single-employee report; one per employee per date
+    # when the report covers several people, so each person's block is complete.
+    holiday_targets = report_uids if multi_employee else [None]
+    for h in holidays:
+        for huid in holiday_targets:
+            val_map = {
+                "date":        str(h.date),
+                "project":     "🏖️ Public Holiday",
+                "milestone":   "—",
+                "task":        "—",
+                "description": h.name or "Holiday",
+                "billable":    "Holiday",
+                "hours":       "—",
+                "notes":       "Public Holiday",
+            }
+            all_rows.append({
+                "date":            h.date,
+                "user_id":         huid,
+                "employee":        emp_names.get(huid, "—") if multi_employee else None,
+                "values":          [val_map.get(k, "—") for k in keys],
+                "row_type":        "Holiday",
+                "entry_hours":     0,
+                "day_total_hours": 0,
+            })
 
     # ── Approved Leave rows ────────────────────────────────────────────────────
     if _uid_list:
@@ -545,6 +594,8 @@ def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
                 }
                 all_rows.append({
                     "date":            cur,
+                    "user_id":         lv.user_id,
+                    "employee":        emp_names.get(lv.user_id, "—") if multi_employee else None,
                     "values":          [val_map.get(k, "—") for k in keys],
                     "row_type":        "Leave",
                     "entry_hours":     0,
@@ -569,36 +620,44 @@ def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
                 "description": perm.reason or "Permission",
                 "billable":    "Permission",
                 "hours":       perm.hours or "—",
-                "notes":       f"Permission approved",
+                "notes":       "Permission approved",
             }
             all_rows.append({
                 "date":            perm.date,
+                "user_id":         perm.user_id,
+                "employee":        emp_names.get(perm.user_id, "—") if multi_employee else None,
                 "values":          [val_map.get(k, "—") for k in keys],
                 "row_type":        "Permission",
                 "entry_hours":     perm.hours or 0,
                 "day_total_hours": 0,
             })
 
-    # Sort all rows by date (then by row_type to group holidays last)
+    # Sort: group by employee (multi-employee reports), then by date, then
+    # work entries before Holiday/Leave/Permission rows on the same date.
     TYPE_ORDER = {"Holiday": 1, "Leave": 2, "Permission": 3}
-    all_rows.sort(key=lambda r: (r["date"], TYPE_ORDER.get(r["row_type"], 0)))
+    all_rows.sort(key=lambda r: (r.get("employee") or "", r["date"],
+                                 TYPE_ORDER.get(r["row_type"], 0)))
     return all_rows
 
 
 @router.get("/individual-time")
 def individual_time_report(start_date: Optional[str] = None, end_date: Optional[str] = None,
-                            user_id: Optional[int] = None, project_id: Optional[int] = None,
+                            user_id: Optional[int] = None, user_ids: Optional[str] = None,
+                            project_id: Optional[int] = None,
                             work_type: Optional[str] = None, is_billable: Optional[bool] = None,
                             columns: Optional[str] = None,
                             db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     start, end = _resolve_range(start_date, end_date)
     keys, headers = _resolve_columns("individual_time", columns)
 
-    employee = db.query(User).filter_by(id=user_id).first() if user_id else None
-    employee_name = employee.name if employee else ""
+    employee_name = _report_employee_name(db, user_id, user_ids)
 
+    # user_ids (multi-select from the Reports tab) was previously not accepted
+    # here, so the employee filter was silently dropped and the download mixed
+    # every employee's entries together — making dates/hours look duplicated.
     all_rows = _resolve_individual_time_rows(
-        db, start, end, user_id, project_id, work_type, is_billable, keys)
+        db, start, end, user_id, project_id, work_type, is_billable, keys,
+        user_ids=user_ids)
 
     output = _build_individual_time_xlsx(headers, keys, all_rows, start, end, employee_name)
     filename = f"individual-time-report-{start}-to-{end}.xlsx"
@@ -634,19 +693,7 @@ def send_report_via_email(
     start, end = _resolve_range(body.start_date, body.end_date)
     keys, headers = _resolve_columns("individual_time", body.columns)
 
-    # Resolve employee name: prefer user_ids (multi) over single user_id
-    if body.user_ids:
-        _eids = [int(x) for x in body.user_ids.split(',') if x.strip().isdigit()]
-        if len(_eids) == 1:
-            emp = db.query(User).filter_by(id=_eids[0]).first()
-            employee_name = emp.name if emp else ""
-        elif len(_eids) > 1:
-            employee_name = "Multiple Employees"
-        else:
-            employee_name = ""
-    else:
-        emp = db.query(User).filter_by(id=body.user_id).first() if body.user_id else None
-        employee_name = emp.name if emp else ""
+    employee_name = _report_employee_name(db, body.user_id, body.user_ids)
 
     all_rows = _resolve_individual_time_rows(
         db, start, end, body.user_id, body.project_id, body.work_type, body.is_billable, keys,
