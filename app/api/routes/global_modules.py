@@ -610,12 +610,13 @@ def global_workload(
     team: Optional[str] = None,
     project_id: Optional[int] = None,
     employee_id: Optional[int] = None,
+    employee_ids: Optional[str] = None,  # comma-separated IDs (multi-select)
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    has_filters = any([team, project_id, employee_id, date_from, date_to])
+    has_filters = any([team, project_id, employee_id, employee_ids, date_from, date_to])
     if not has_filters:
         cached = cache.get("global:workload")
         if cached is not None:
@@ -629,7 +630,10 @@ def global_workload(
     users_q = db.query(User).filter(User.is_active == True)
     if team:
         users_q = users_q.filter(User.role == team)
-    if employee_id:
+    if employee_ids:
+        _eids = [int(x) for x in employee_ids.split(',') if x.strip().isdigit()]
+        if _eids: users_q = users_q.filter(User.id.in_(_eids))
+    elif employee_id:
         users_q = users_q.filter(User.id == employee_id)
     users = users_q.all()
 

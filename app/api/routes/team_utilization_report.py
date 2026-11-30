@@ -180,6 +180,7 @@ def team_utilization_export(
     end_date:    Optional[str] = None,
     role:        Optional[str] = None,
     user_id:     Optional[int] = None,
+    user_ids:    Optional[str] = None,  # comma-separated IDs (multi-select)
     project_id:  Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -194,7 +195,10 @@ def team_utilization_export(
         q = q.filter(WorkHours.date <= date_cls.fromisoformat(end_date))
     if role:
         q = q.filter(User.role == role)
-    if user_id:
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(WorkHours.user_id.in_(_ids))
+    elif user_id:
         q = q.filter(WorkHours.user_id == user_id)
     if project_id:
         q = q.filter(WorkHours.project_id == project_id)
@@ -361,6 +365,7 @@ def team_utilization_data(
     end_date:    Optional[str] = None,
     role:        Optional[str] = None,
     user_id:     Optional[int] = None,
+    user_ids:    Optional[str] = None,  # comma-separated IDs (multi-select)
     project_id:  Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -374,7 +379,10 @@ def team_utilization_data(
         q = q.filter(WorkHours.date <= date_cls.fromisoformat(end_date))
     if role:
         q = q.filter(User.role == role)
-    if user_id:
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(WorkHours.user_id.in_(_ids))
+    elif user_id:
         q = q.filter(WorkHours.user_id == user_id)
     if project_id:
         q = q.filter(WorkHours.project_id == project_id)

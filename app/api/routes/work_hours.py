@@ -206,6 +206,7 @@ def _build_fast(w: WorkHours, user_map: dict, proj_map: dict, assign_map: dict, 
 def list_work_hours(
     project_id: Optional[int] = None,
     user_id: Optional[int] = None,
+    user_ids: Optional[str] = None,   # comma-separated list of user IDs (multi-select)
     team: Optional[str] = None,
     team_id: Optional[int] = None,
     milestone_num: Optional[int] = None,
@@ -221,7 +222,11 @@ def list_work_hours(
     if not can_view_elevated(current_user) and current_user.role != "Functional Consultant":
         q = q.filter(WorkHours.user_id == current_user.id)
     if project_id: q = q.filter(WorkHours.project_id == project_id)
-    if user_id:    q = q.filter(WorkHours.user_id == user_id)
+    # multi-select user filter: user_ids takes precedence over single user_id
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(WorkHours.user_id.in_(_ids))
+    elif user_id:  q = q.filter(WorkHours.user_id == user_id)
     if date_from:  q = q.filter(WorkHours.date >= date_from)
     if date_to:    q = q.filter(WorkHours.date <= date_to)
     if team:
@@ -274,6 +279,7 @@ def list_work_hours(
 def work_hours_summary(
     project_id: Optional[int] = None,
     user_id: Optional[int] = None,
+    user_ids: Optional[str] = None,   # comma-separated list of user IDs (multi-select)
     team: Optional[str] = None,
     team_id: Optional[int] = None,
     milestone_num: Optional[int] = None,
@@ -292,7 +298,11 @@ def work_hours_summary(
         WorkHours.date <= d_to
     )
     if project_id: q = q.filter(WorkHours.project_id == project_id)
-    if user_id:    q = q.filter(WorkHours.user_id == user_id)
+    # multi-select user filter
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(WorkHours.user_id.in_(_ids))
+    elif user_id:  q = q.filter(WorkHours.user_id == user_id)
     if team:
         user_ids = [u.id for u in db.query(User).filter(User.role == team).all()]
         q = q.filter(WorkHours.user_id.in_(user_ids))

@@ -31,14 +31,17 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import Optional
-from datetime import date as date_cls
+from datetime import date as date_cls, timedelta, datetime as _dt
 from io import BytesIO
+import base64
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from pydantic import BaseModel
 
 from app.db.database import get_db
 from app.models.models import WorkHours, LeaveRequest, Permission, Holiday, User, Project, CustomMilestone, CustomTask, MilestoneReport
 from app.core.deps import get_current_user
+from app.services.email_service import send_report_email
 
 
 # ── Bulk lookups (avoid one query per row) ───────────────────────────────────
@@ -57,6 +60,21 @@ def _user_names(db: Session, ids) -> dict:
 router = APIRouter(prefix="/timesheet/reports", tags=["Timesheet Reports"])
 
 MIN_DAILY_HOURS = 7.0
+
+# ── Colour palette for Individual Time Report rows ───────────────────────────
+ROW_COLORS = {
+    "Billable":     "E2EFDA",  # light green
+    "Non-Billable": "FCE4D6",  # light peach
+    "Training":     "DAE8FC",  # light blue
+    "No Work":      "F2F2F2",  # light grey
+    "R&D":          "DAD8F5",  # light lavender
+    "BD":           "FFF0CC",  # light amber
+    "Holiday":      "FFF2CC",  # gold
+    "Leave":        "EDD9F7",  # light purple
+    "Permission":   "FDE7E9",  # light pink
+}
+HOURS_LOW_FILL  = "FFCCCC"   # day total < 7h (warning)
+HOURS_HIGH_FILL = "C6EFCE"   # day total ≥ 7h (ok)
 
 
 # ── Per-report timeline filter ────────────────────────────────────────────────
@@ -84,7 +102,7 @@ def _resolve_range(start_date: Optional[str] = None, end_date: Optional[str] = N
 # Per-report field keys -> column headers. Order here is just the default;
 # actual output order/selection is driven by the `columns` query param.
 REPORT_FIELDS = {
-    "individual_time": [("start_date", "Start Date"), ("end_date", "End Date"), ("project", "Project"),
+    "individual_time": [("date", "Date"), ("project", "Project"),
                          ("milestone", "Milestone"), ("task", "Task"), ("description", "Description"),
                          ("billable", "Billable / Non-Billable"), ("hours", "Number of Hours"),
                          ("notes", "Notes")],
@@ -117,7 +135,9 @@ def _resolve_columns(report_key: str, columns: Optional[str]):
 
 
 # ── Shared xlsx builder ───────────────────────────────────────────────────────
-def _build_xlsx(title: str, headers: list, rows: list, filename: str, subtitle: str = ""):
+def _xlsx_bytes(title: str, headers: list, rows: list, subtitle: str = "") -> BytesIO:
+    """Build an xlsx workbook and return raw BytesIO (no HTTP response).
+    Used by both download endpoints and the email attachment helper."""
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = title[:31] or "Report"
@@ -175,11 +195,219 @@ def _build_xlsx(title: str, headers: list, rows: list, filename: str, subtitle: 
         col_letter = chr(ord("A") + col_idx - 1)
         ws.column_dimensions[col_letter].width = 22
 
-    output = BytesIO()
-    wb.save(output); output.seek(0)
+    output = BytesIO(); wb.save(output); output.seek(0)
+    return output
+
+
+def _build_xlsx(title: str, headers: list, rows: list, filename: str, subtitle: str = ""):
+    """Build xlsx and return a streaming HTTP response (download)."""
+    output = _xlsx_bytes(title, headers, rows, subtitle)
     return StreamingResponse(output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+# ── Individual Time Report — specialised 2-sheet builder ─────────────────────
+def _build_individual_time_xlsx(
+    headers: list, keys: list,
+    all_rows: list,  # each: {values, row_type, entry_hours, day_total_hours, date}
+    start: date_cls, end: date_cls, employee_name: str,
+) -> BytesIO:
+    """
+    Sheet 1 — Summary: totals by work type, holiday/leave days, avg hours.
+    Sheet 2 — Time Log: colour-coded rows + hours column highlights.
+    Returns raw BytesIO so callers can either stream or attach to email.
+    """
+    wb = openpyxl.Workbook()
+
+    def fill(hex_c): return PatternFill("solid", fgColor=hex_c)
+    def bdr():
+        s = Side(style="thin", color="CCCCCC")
+        return Border(left=s, right=s, top=s, bottom=s)
+
+    HDR_FILL = fill("1F3864")
+    COL_FILL = fill("BDD7EE")
+
+    # ── Sheet 1: Summary ─────────────────────────────────────────────────────
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+
+    ws_sum.merge_cells("A1:D1")
+    t = ws_sum["A1"]
+    t.value = "Individual Time Report — Summary"
+    t.font = Font(bold=True, color="FFFFFF", size=13, name="Calibri")
+    t.fill = HDR_FILL; t.alignment = Alignment(horizontal="left", vertical="center")
+    ws_sum.row_dimensions[1].height = 26
+
+    meta = [("Employee", employee_name or "All Employees"),
+            ("Period",   f"{start} → {end}"),
+            ("Generated", _dt.utcnow().strftime("%Y-%m-%d %H:%M UTC"))]
+    for i, (k, v) in enumerate(meta, 2):
+        ws_sum.cell(i, 1).value = k
+        ws_sum.cell(i, 1).font = Font(bold=True, size=9, color="444444", name="Calibri")
+        ws_sum.cell(i, 2).value = v
+        ws_sum.cell(i, 2).font = Font(size=9, name="Calibri")
+        ws_sum.row_dimensions[i].height = 15
+
+    shdr_row = len(meta) + 3   # row 6
+    for col, h in enumerate(["Category", "Count / Days", "Hours"], 1):
+        c = ws_sum.cell(shdr_row, col)
+        c.value = h
+        c.font = Font(bold=True, color="1F3864", size=9, name="Calibri")
+        c.fill = COL_FILL; c.border = bdr()
+        c.alignment = Alignment(horizontal="center")
+    ws_sum.row_dimensions[shdr_row].height = 18
+
+    # Compute stats
+    from collections import defaultdict
+    work_hrs: dict = defaultdict(float)
+    holiday_dates: set = set()
+    leave_dates: set = set()
+    perm_hrs = 0.0
+    for r in all_rows:
+        t_type = r["row_type"]; eh = r.get("entry_hours", 0) or 0
+        if t_type == "Holiday":      holiday_dates.add(r["date"])
+        elif t_type == "Leave":      leave_dates.add(r["date"])
+        elif t_type == "Permission": perm_hrs += eh
+        else:                        work_hrs[t_type] += eh
+
+    total_work_hours = sum(work_hrs.values())
+    total_period_days = (end - start).days + 1
+    work_dates_set = {r["date"] for r in all_rows
+                      if r["row_type"] not in ("Holiday", "Leave", "Permission")}
+    avg_hours = round(total_work_hours / len(work_dates_set), 1) if work_dates_set else 0.0
+
+    TYPE_COLOR_SUM = {
+        "Billable Work":      "E2EFDA", "Non-Billable Work": "FCE4D6",
+        "Training":           "DAE8FC", "No Work":           "F2F2F2",
+        "R&D":                "DAD8F5", "BD":                "FFF0CC",
+        "Public Holidays":    "FFF2CC", "Approved Leave":    "EDD9F7",
+        "Permissions (hrs)":  "FDE7E9",
+    }
+    display_map = {
+        "Billable": "Billable Work", "Non-Billable": "Non-Billable Work",
+        "Training": "Training",      "No Work":      "No Work",
+        "R&D":      "R&D",           "BD":           "BD",
+    }
+    sum_rows_data = [(display_map.get(k, k), "—", round(v, 2))
+                     for k, v in work_hrs.items()]
+    sum_rows_data += [
+        ("Public Holidays",    len(holiday_dates), "—"),
+        ("Approved Leave",     len(leave_dates),   "—"),
+        ("Permissions (hrs)",  "—",                round(perm_hrs, 2)),
+        ("Total Days in Period", total_period_days, "—"),
+    ]
+
+    for i, (cat, cnt, hrs) in enumerate(sum_rows_data, shdr_row + 1):
+        bg = fill(TYPE_COLOR_SUM.get(cat, "FFFFFF"))
+        for col, val in enumerate([cat, cnt, hrs], 1):
+            cell = ws_sum.cell(i, col)
+            cell.value = val; cell.fill = bg; cell.border = bdr()
+            cell.font = Font(size=9, name="Calibri")
+            if col > 1: cell.alignment = Alignment(horizontal="center")
+        ws_sum.row_dimensions[i].height = 16
+
+    tot_row = shdr_row + len(sum_rows_data) + 1
+    for col, val in enumerate(["Total Hours Logged", "—", round(total_work_hours, 2)], 1):
+        c = ws_sum.cell(tot_row, col)
+        c.value = val; c.fill = fill("1F3864"); c.border = bdr()
+        c.font = Font(bold=True, color="FFFFFF", size=9, name="Calibri")
+        if col > 1: c.alignment = Alignment(horizontal="center")
+    avg_row = tot_row + 1
+    for col, val in enumerate(["Avg Hours / Working Day", "—", avg_hours], 1):
+        c = ws_sum.cell(avg_row, col)
+        c.value = val; c.fill = fill("2D5A8E"); c.border = bdr()
+        c.font = Font(bold=True, color="FFFFFF", size=9, name="Calibri")
+        if col > 1: c.alignment = Alignment(horizontal="center")
+
+    # Colour legend in summary
+    leg_row = avg_row + 2
+    ws_sum.merge_cells(f"A{leg_row}:D{leg_row}")
+    ws_sum.cell(leg_row, 1).value = "Colour Legend — Time Log sheet:"
+    ws_sum.cell(leg_row, 1).font = Font(bold=True, size=8, color="444444", name="Calibri")
+    legend_items = [
+        ("Billable",     "E2EFDA"), ("Non-Billable", "FCE4D6"), ("Training", "DAE8FC"),
+        ("No Work",      "F2F2F2"), ("R&D / BD",     "DAD8F5"), ("Holiday",  "FFF2CC"),
+        ("Leave",        "EDD9F7"), ("Hours < 7h",   "FFCCCC"), ("Hours ≥ 7h","C6EFCE"),
+    ]
+    for li, (label, hex_c) in enumerate(legend_items):
+        ri = leg_row + 1 + li
+        ws_sum.cell(ri, 1).value = "  "; ws_sum.cell(ri, 1).fill = fill(hex_c)
+        ws_sum.cell(ri, 1).border = bdr()
+        ws_sum.cell(ri, 2).value = label
+        ws_sum.cell(ri, 2).font = Font(size=8, name="Calibri")
+        ws_sum.row_dimensions[ri].height = 14
+
+    for col_letter, w in zip("ABCD", [28, 15, 15, 15]):
+        ws_sum.column_dimensions[col_letter].width = w
+
+    # ── Sheet 2: Time Log ─────────────────────────────────────────────────────
+    ws = wb.create_sheet("Time Log")
+    ncols = len(headers)
+    last_col = chr(ord("A") + ncols - 1)
+
+    ws.merge_cells(f"A1:{last_col}1")
+    c = ws["A1"]
+    c.value = "Individual Time Report — Time Log"
+    c.font = Font(bold=True, color="FFFFFF", size=12, name="Calibri")
+    c.fill = HDR_FILL; c.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 24
+
+    ws.merge_cells(f"A2:{last_col}2")
+    c2 = ws["A2"]
+    c2.value = (f"Period: {start} → {end}" +
+                (f"   |   Employee: {employee_name}" if employee_name else ""))
+    c2.font = Font(italic=True, color="555555", size=9, name="Calibri")
+    c2.fill = fill("D9E8F5"); c2.alignment = Alignment(horizontal="left")
+    ws.row_dimensions[2].height = 16
+
+    ws.merge_cells(f"A3:{last_col}3")
+    ws.cell(3, 1).value = (
+        "🟢 Billable   🟠 Non-Billable   🔵 Training   🟣 Leave   🟡 Holiday   "
+        "⬜ No Work   🔴 Hours < 7h/day   🟩 Hours ≥ 7h/day"
+    )
+    ws.cell(3, 1).font = Font(size=7.5, italic=True, color="555555", name="Calibri")
+    ws.cell(3, 1).fill = fill("F5F5F5")
+    ws.row_dimensions[3].height = 13
+
+    for col, h in enumerate(headers, 1):
+        hc = ws.cell(4, col, h)
+        hc.font = Font(bold=True, color="1F3864", size=9, name="Calibri")
+        hc.fill = COL_FILL; hc.border = bdr()
+        hc.alignment = Alignment(horizontal="center")
+    ws.row_dimensions[4].height = 18
+
+    hours_col_1b = (keys.index("hours") + 1) if "hours" in keys else None
+
+    data_row = 5
+    for r in all_rows:
+        row_type = r["row_type"]
+        row_hex  = ROW_COLORS.get(row_type, "FFFFFF")
+        values   = r["values"]
+        day_tot  = r.get("day_total_hours", 0) or 0
+        for col, val in enumerate(values, 1):
+            cell = ws.cell(data_row, col, val if val not in (None, "") else "—")
+            cell.font = Font(size=9, name="Calibri"); cell.border = bdr()
+            if hours_col_1b and col == hours_col_1b \
+                    and row_type not in ("Holiday", "Leave", "Permission"):
+                h_fill = HOURS_LOW_FILL if isinstance(day_tot, (int, float)) and day_tot < MIN_DAILY_HOURS else HOURS_HIGH_FILL
+                cell.fill = fill(h_fill)
+            else:
+                cell.fill = fill(row_hex)
+        data_row += 1
+
+    if not all_rows:
+        ws.merge_cells(f"A5:{last_col}5")
+        ws.cell(5, 1).value = "No records for the selected filters."
+        ws.cell(5, 1).font = Font(italic=True, size=9, color="999999", name="Calibri")
+
+    col_widths = {"date": 14, "project": 24, "milestone": 22, "task": 22,
+                  "description": 30, "billable": 20, "hours": 14, "notes": 28}
+    for i, k in enumerate(keys):
+        ws.column_dimensions[chr(ord("A") + i)].width = col_widths.get(k, 20)
+
+    output = BytesIO(); wb.save(output); output.seek(0)
+    return output
 
 
 def _period_label(start, end):
@@ -187,6 +415,176 @@ def _period_label(start, end):
 
 
 # ── 1. Individual Time Report ─────────────────────────────────────────────────
+
+def _resolve_individual_time_rows(db: Session, start: date_cls, end: date_cls,
+                                   user_id: Optional[int], project_id: Optional[int],
+                                   work_type: Optional[str], is_billable: Optional[bool],
+                                   keys: list,
+                                   user_ids: Optional[str] = None) -> list:
+    """
+    Build the enriched row list for the individual time report.
+    Returns a list of dicts: {values: [...], row_type: str, entry_hours: float,
+                               day_total_hours: float, date: date_cls}
+    Includes regular WorkHours entries + holiday rows + approved leave rows.
+    user_ids (comma-sep string) takes precedence over single user_id for multi-select.
+    """
+    # Resolve user filter: multi-select string takes precedence
+    _uid_list = None
+    if user_ids:
+        _uid_list = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+    elif user_id:
+        _uid_list = [user_id]
+
+    # ── WorkHours entries ─────────────────────────────────────────────────────
+    q = db.query(WorkHours).filter(WorkHours.date >= start, WorkHours.date <= end)
+    if _uid_list:  q = q.filter(WorkHours.user_id.in_(_uid_list))
+    if project_id: q = q.filter(WorkHours.project_id == project_id)
+    if work_type:  q = q.filter(WorkHours.work_type == work_type)
+    elif is_billable is not None: q = q.filter(WorkHours.is_billable == is_billable)
+    entries = q.order_by(WorkHours.date).all()
+
+    proj_names = _project_names(db, (w.project_id for w in entries))
+
+    # Pre-compute daily totals to drive hours-cell colouring
+    from collections import defaultdict
+    day_totals: dict = defaultdict(float)
+    for w in entries:
+        day_totals[w.date] = day_totals[w.date] + (w.hours_spent or 0)
+
+    # Batch milestone/task lookups
+    cm_ids = {w.custom_milestone_id for w in entries if w.custom_milestone_id}
+    mr_ids = {w.milestone_report_id for w in entries if w.milestone_report_id}
+    ct_ids = {w.custom_task_id for w in entries if w.custom_task_id}
+    cm_map = {cm.id: cm for cm in db.query(CustomMilestone).filter(CustomMilestone.id.in_(cm_ids)).all()} if cm_ids else {}
+    mr_map = {mr.id: mr for mr in db.query(MilestoneReport).filter(MilestoneReport.id.in_(mr_ids)).all()} if mr_ids else {}
+    ct_map = {ct.id: ct for ct in db.query(CustomTask).filter(CustomTask.id.in_(ct_ids)).all()} if ct_ids else {}
+
+    all_rows: list = []
+    for w in entries:
+        pname = proj_names.get(w.project_id) if w.project_id else None
+
+        milestone_name = None; milestone_desc = None
+        if w.custom_milestone_id and w.custom_milestone_id in cm_map:
+            cm = cm_map[w.custom_milestone_id]
+            milestone_name = cm.name; milestone_desc = cm.description
+        if not milestone_name and w.milestone_report_id and w.milestone_report_id in mr_map:
+            milestone_name = mr_map[w.milestone_report_id].report_name
+
+        task_name = None
+        if w.custom_task_id and w.custom_task_id in ct_map:
+            task_name = ct_map[w.custom_task_id].name
+        if not task_name and w.task_name:
+            task_name = w.task_name
+
+        wtype = w.work_type if w.work_type else ("Billable" if (w.is_billable if w.is_billable is not None else True) else "Non-Billable")
+
+        val_map = {
+            "date":        str(w.date),
+            "project":     pname if pname is not None else "📋 General",
+            "milestone":   milestone_name or "—",
+            "task":        task_name or "",
+            "description": milestone_desc or "—",
+            "billable":    wtype,
+            "hours":       w.hours_spent or 0,
+            "notes":       w.notes or "",
+        }
+        all_rows.append({
+            "date":            w.date,
+            "values":          [val_map.get(k, "—") for k in keys],
+            "row_type":        wtype,
+            "entry_hours":     w.hours_spent or 0,
+            "day_total_hours": day_totals[w.date],
+        })
+
+    # ── Holiday rows (global + project-specific) ───────────────────────────────
+    hq = db.query(Holiday).filter(Holiday.date >= start, Holiday.date <= end)
+    if project_id:
+        hq = hq.filter((Holiday.project_id == project_id) | (Holiday.project_id == None))
+    else:
+        hq = hq.filter(Holiday.project_id == None)
+    for h in hq.all():
+        val_map = {
+            "date":        str(h.date),
+            "project":     "🏖️ Public Holiday",
+            "milestone":   "—",
+            "task":        "—",
+            "description": h.name or "Holiday",
+            "billable":    "Holiday",
+            "hours":       "—",
+            "notes":       "Public Holiday",
+        }
+        all_rows.append({
+            "date":            h.date,
+            "values":          [val_map.get(k, "—") for k in keys],
+            "row_type":        "Holiday",
+            "entry_hours":     0,
+            "day_total_hours": 0,
+        })
+
+    # ── Approved Leave rows ────────────────────────────────────────────────────
+    if _uid_list:
+        lq = db.query(LeaveRequest).filter(
+            LeaveRequest.user_id.in_(_uid_list),
+            LeaveRequest.date_from <= end,
+            LeaveRequest.date_to >= start,
+            LeaveRequest.status == "Approved",
+        )
+        for lv in lq.all():
+            cur = max(lv.date_from, start)
+            until = min(lv.date_to, end)
+            while cur <= until:
+                val_map = {
+                    "date":        str(cur),
+                    "project":     "🌴 Leave",
+                    "milestone":   "—",
+                    "task":        "—",
+                    "description": lv.reason or "Approved Leave",
+                    "billable":    "Leave",
+                    "hours":       "—",
+                    "notes":       f"Leave ({lv.leave_type or 'Approved'})",
+                }
+                all_rows.append({
+                    "date":            cur,
+                    "values":          [val_map.get(k, "—") for k in keys],
+                    "row_type":        "Leave",
+                    "entry_hours":     0,
+                    "day_total_hours": 0,
+                })
+                cur += timedelta(days=1)
+
+    # ── Approved Permission rows ───────────────────────────────────────────────
+    if _uid_list:
+        perm_q = db.query(Permission).filter(
+            Permission.user_id.in_(_uid_list),
+            Permission.date >= start,
+            Permission.date <= end,
+            Permission.status == "Approved",
+        )
+        for perm in perm_q.all():
+            val_map = {
+                "date":        str(perm.date),
+                "project":     "⏱️ Permission",
+                "milestone":   "—",
+                "task":        "—",
+                "description": perm.reason or "Permission",
+                "billable":    "Permission",
+                "hours":       perm.hours or "—",
+                "notes":       f"Permission approved",
+            }
+            all_rows.append({
+                "date":            perm.date,
+                "values":          [val_map.get(k, "—") for k in keys],
+                "row_type":        "Permission",
+                "entry_hours":     perm.hours or 0,
+                "day_total_hours": 0,
+            })
+
+    # Sort all rows by date (then by row_type to group holidays last)
+    TYPE_ORDER = {"Holiday": 1, "Leave": 2, "Permission": 3}
+    all_rows.sort(key=lambda r: (r["date"], TYPE_ORDER.get(r["row_type"], 0)))
+    return all_rows
+
+
 @router.get("/individual-time")
 def individual_time_report(start_date: Optional[str] = None, end_date: Optional[str] = None,
                             user_id: Optional[int] = None, project_id: Optional[int] = None,
@@ -196,69 +594,99 @@ def individual_time_report(start_date: Optional[str] = None, end_date: Optional[
     start, end = _resolve_range(start_date, end_date)
     keys, headers = _resolve_columns("individual_time", columns)
 
-    q = db.query(WorkHours).filter(WorkHours.date >= start, WorkHours.date <= end)
-    if user_id: q = q.filter(WorkHours.user_id == user_id)
-    if project_id: q = q.filter(WorkHours.project_id == project_id)
-    if work_type: q = q.filter(WorkHours.work_type == work_type)
-    elif is_billable is not None: q = q.filter(WorkHours.is_billable == is_billable)
-    entries = q.order_by(WorkHours.date).all()
-
-    proj_names = _project_names(db, (w.project_id for w in entries))
-    rows = []
-    for w in entries:
-        pname = proj_names.get(w.project_id) if w.project_id else None
-
-        # Milestone: prefer CustomMilestone name; fallback to MilestoneReport name for DA/report-only projects
-        milestone_name = None
-        milestone_desc = None
-        if w.custom_milestone_id:
-            cm = db.query(CustomMilestone).filter_by(id=w.custom_milestone_id).first()
-            if cm:
-                milestone_name = cm.name
-                milestone_desc = cm.description
-        if not milestone_name and w.milestone_report_id:
-            mr = db.query(MilestoneReport).filter_by(id=w.milestone_report_id).first()
-            if mr:
-                milestone_name = mr.report_name  # report-only project: put report name in Milestone column
-
-        # Task: from CustomTask; leave empty for report-only projects (no task structure)
-        task_name = None
-        if w.custom_task_id:
-            ct = db.query(CustomTask).filter_by(id=w.custom_task_id).first()
-            if ct:
-                task_name = ct.name
-        if not task_name and w.task_name:
-            task_name = w.task_name  # fallback to free-text task_name if set
-
-        values = {
-            "start_date": str(w.date), "end_date": str(w.date),
-            "project": pname if pname is not None else "📋 General",
-            "milestone": milestone_name or "—",
-            "task": task_name or "",  # intentionally empty (not "—") for report-only projects
-            "description": milestone_desc or "—",
-            "billable": w.work_type if w.work_type else ("Billable" if (w.is_billable if w.is_billable is not None else True) else "Non-Billable"),
-            "hours": w.hours_spent or 0,
-            "notes": w.notes or "",
-        }
-        rows.append([values[k] for k in keys])
-
     employee = db.query(User).filter_by(id=user_id).first() if user_id else None
-    subtitle = _period_label(start, end) + (f" | Employee: {employee.name}" if employee else "")
-    return _build_xlsx("Individual Time Report", headers, rows,
-                        f"individual-time-report-{start}-to-{end}.xlsx", subtitle)
+    employee_name = employee.name if employee else ""
+
+    all_rows = _resolve_individual_time_rows(
+        db, start, end, user_id, project_id, work_type, is_billable, keys)
+
+    output = _build_individual_time_xlsx(headers, keys, all_rows, start, end, employee_name)
+    filename = f"individual-time-report-{start}-to-{end}.xlsx"
+    return StreamingResponse(output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+# ── Email request model + endpoint ────────────────────────────────────────────
+class ReportEmailRequest(BaseModel):
+    report_type: str          # "individual_time" only for now
+    to_email: str
+    start_date: Optional[str] = None
+    end_date:   Optional[str] = None
+    user_id:    Optional[int] = None
+    user_ids:   Optional[str] = None   # comma-separated list of user IDs (multi-select)
+    project_id: Optional[int] = None
+    work_type:  Optional[str] = None
+    is_billable: Optional[bool] = None
+    columns:    Optional[str] = None
+    note:       Optional[str] = None   # optional personal message from sender
+
+
+@router.post("/email")
+def send_report_via_email(
+    body: ReportEmailRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if body.report_type != "individual_time":
+        raise HTTPException(400, "Only 'individual_time' report type supports email sending currently.")
+
+    start, end = _resolve_range(body.start_date, body.end_date)
+    keys, headers = _resolve_columns("individual_time", body.columns)
+
+    # Resolve employee name: prefer user_ids (multi) over single user_id
+    if body.user_ids:
+        _eids = [int(x) for x in body.user_ids.split(',') if x.strip().isdigit()]
+        if len(_eids) == 1:
+            emp = db.query(User).filter_by(id=_eids[0]).first()
+            employee_name = emp.name if emp else ""
+        elif len(_eids) > 1:
+            employee_name = "Multiple Employees"
+        else:
+            employee_name = ""
+    else:
+        emp = db.query(User).filter_by(id=body.user_id).first() if body.user_id else None
+        employee_name = emp.name if emp else ""
+
+    all_rows = _resolve_individual_time_rows(
+        db, start, end, body.user_id, body.project_id, body.work_type, body.is_billable, keys,
+        user_ids=body.user_ids)
+
+    xlsx_bytes_io = _build_individual_time_xlsx(headers, keys, all_rows, start, end, employee_name)
+    xlsx_bytes = xlsx_bytes_io.getvalue()
+
+    filename = f"individual-time-report-{start}-to-{end}.xlsx"
+    period = f"{start} to {end}"
+    sender_name = current_user.name if current_user.name else current_user.email
+
+    send_report_email(
+        to=body.to_email,
+        report_name="Individual Time Report",
+        period=period,
+        employee_name=employee_name or sender_name,
+        sender_name=sender_name,
+        xlsx_bytes=xlsx_bytes,
+        filename=filename,
+        note=body.note,
+    )
+    return {"success": True, "message": f"Report emailed to {body.to_email}"}
 
 
 # ── 2. Leave Report ────────────────────────────────────────────────────────────
 @router.get("/leave")
 def leave_report(start_date: Optional[str] = None, end_date: Optional[str] = None,
-                  user_id: Optional[int] = None, columns: Optional[str] = None,
+                  user_id: Optional[int] = None, user_ids: Optional[str] = None,
+                  columns: Optional[str] = None,
                   db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     start, end = _resolve_range(start_date, end_date)
     keys, headers = _resolve_columns("leave", columns)
 
     q = db.query(LeaveRequest).filter(LeaveRequest.date_from <= end, LeaveRequest.date_to >= start,
                                        LeaveRequest.status == "Approved")
-    if user_id: q = q.filter(LeaveRequest.user_id == user_id)
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(LeaveRequest.user_id.in_(_ids))
+    elif user_id: q = q.filter(LeaveRequest.user_id == user_id)
     leaves = q.order_by(LeaveRequest.date_from).all()
 
     names = _user_names(db, (l.user_id for l in leaves))
@@ -282,7 +710,8 @@ def leave_report(start_date: Optional[str] = None, end_date: Optional[str] = Non
 # ── 3. Overtime Report ─────────────────────────────────────────────────────────
 @router.get("/overtime")
 def overtime_report(start_date: Optional[str] = None, end_date: Optional[str] = None,
-                     user_id: Optional[int] = None, project_id: Optional[int] = None, columns: Optional[str] = None,
+                     user_id: Optional[int] = None, user_ids: Optional[str] = None,
+                     project_id: Optional[int] = None, columns: Optional[str] = None,
                      db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     start, end = _resolve_range(start_date, end_date)
     keys, headers = _resolve_columns("overtime", columns)
@@ -290,7 +719,10 @@ def overtime_report(start_date: Optional[str] = None, end_date: Optional[str] = 
     # Only the three columns needed — avoids building full ORM objects.
     q = db.query(WorkHours.user_id, WorkHours.date, WorkHours.hours_spent)\
         .filter(WorkHours.date >= start, WorkHours.date <= end)
-    if user_id: q = q.filter(WorkHours.user_id == user_id)
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(WorkHours.user_id.in_(_ids))
+    elif user_id: q = q.filter(WorkHours.user_id == user_id)
     if project_id: q = q.filter(WorkHours.project_id == project_id)
     entries = q.all()
 
@@ -343,14 +775,18 @@ def holiday_report(start_date: Optional[str] = None, end_date: Optional[str] = N
 # ── 5. Permission Report ───────────────────────────────────────────────────────
 @router.get("/permission")
 def permission_report(start_date: Optional[str] = None, end_date: Optional[str] = None,
-                       user_id: Optional[int] = None, columns: Optional[str] = None,
+                       user_id: Optional[int] = None, user_ids: Optional[str] = None,
+                       columns: Optional[str] = None,
                        db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     start, end = _resolve_range(start_date, end_date)
     keys, headers = _resolve_columns("permission", columns)
 
     q = db.query(Permission).filter(Permission.date >= start, Permission.date <= end,
                                      Permission.status == "Approved")
-    if user_id: q = q.filter(Permission.user_id == user_id)
+    if user_ids:
+        _ids = [int(x) for x in user_ids.split(',') if x.strip().isdigit()]
+        if _ids: q = q.filter(Permission.user_id.in_(_ids))
+    elif user_id: q = q.filter(Permission.user_id == user_id)
     perms = q.order_by(Permission.date).all()
 
     names = _user_names(db, (p.user_id for p in perms))

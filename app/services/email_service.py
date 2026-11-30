@@ -299,6 +299,165 @@ def send_mailbox_email(
         return False
 
 
+def send_report_email(
+    to: str,
+    report_name: str,
+    period: str,
+    employee_name: str,
+    sender_name: str,
+    xlsx_bytes: bytes,
+    filename: str,
+    note: str = None,
+) -> bool:
+    """Send an Individual Time Report as a rich HTML email with an xlsx attachment.
+
+    Uses Brevo's attachment API (base64-encoded content).
+    """
+    import base64 as _b64
+    attachment_b64 = _b64.b64encode(xlsx_bytes).decode("ascii")
+
+    note_block = ""
+    if note:
+        note_block = f"""
+        <div style="background:#f0f9ff;border-left:4px solid #0ea5e9;border-radius:0 8px 8px 0;
+                    padding:14px 18px;margin-bottom:24px;">
+          <p style="font-size:13px;color:#0369a1;margin:0 0 4px;font-weight:600;">Message from {sender_name}:</p>
+          <p style="font-size:13px;color:#0c4a6e;margin:0;line-height:1.6;">{note}</p>
+        </div>"""
+
+    subject = f"[Axon WBS] {report_name} — {period}"
+    body = f"""
+    <div style="font-family:Arial,sans-serif;max-width:580px;margin:0 auto;background:#f8fafc;
+                border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
+
+      <!-- Header -->
+      <div style="background:linear-gradient(135deg,#091525,#0f2448);padding:28px 36px;">
+        <table cellpadding="0" cellspacing="0" style="width:100%;">
+          <tr>
+            <td>
+              <h1 style="color:#fff;font-size:20px;margin:0;letter-spacing:0.04em;">AXON</h1>
+              <p style="color:#4a6080;font-size:10px;margin:3px 0 0;letter-spacing:0.08em;">
+                REQUIREMENT &amp; TRACKING SYSTEM
+              </p>
+            </td>
+            <td style="text-align:right;">
+              <span style="display:inline-block;background:rgba(255,255,255,0.1);color:#a0c4f8;
+                           font-size:11px;padding:4px 12px;border-radius:20px;border:1px solid rgba(255,255,255,0.15);">
+                Time Report
+              </span>
+            </td>
+          </tr>
+        </table>
+      </div>
+
+      <!-- Body -->
+      <div style="padding:32px 36px;">
+        <h2 style="color:#0f172a;font-size:17px;margin:0 0 6px;">{report_name}</h2>
+        <p style="color:#64748b;font-size:13px;margin:0 0 24px;">Sent by <strong>{sender_name}</strong> via Axon WBS</p>
+
+        <!-- Meta card -->
+        <div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;
+                    padding:16px 20px;margin-bottom:24px;">
+          <table cellpadding="0" cellspacing="0" style="width:100%;font-size:13px;color:#334155;">
+            <tr>
+              <td style="padding:5px 0;"><strong>Employee</strong></td>
+              <td style="padding:5px 0;color:#1e40af;">{employee_name or "All Employees"}</td>
+            </tr>
+            <tr>
+              <td style="padding:5px 0;"><strong>Period</strong></td>
+              <td style="padding:5px 0;">{period}</td>
+            </tr>
+            <tr>
+              <td style="padding:5px 0;"><strong>Report</strong></td>
+              <td style="padding:5px 0;">{filename}</td>
+            </tr>
+          </table>
+        </div>
+
+        {note_block}
+
+        <!-- Colour legend -->
+        <div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;
+                    padding:16px 20px;margin-bottom:24px;">
+          <p style="font-size:12px;font-weight:600;color:#475569;margin:0 0 10px;
+                    text-transform:uppercase;letter-spacing:0.05em;">Colour Guide</p>
+          <table cellpadding="0" cellspacing="0">
+            {"".join(
+              f'<tr><td style="width:14px;height:14px;background:#{hx};border-radius:3px;border:1px solid #ddd;"></td>'
+              f'<td style="font-size:12px;color:#475569;padding:2px 10px 2px 8px;">{lbl}</td></tr>'
+              for lbl, hx in [
+                ("Billable",         "E2EFDA"),("Non-Billable","FCE4D6"),("Training","DAE8FC"),
+                ("No Work / R&D",    "F2F2F2"),("Holiday",     "FFF2CC"),("Leave",   "EDD9F7"),
+                ("Hours &lt; 7h/day","FFCCCC"),("Hours ≥ 7h/day","C6EFCE"),
+              ]
+            )}
+          </table>
+        </div>
+
+        <p style="font-size:13px;color:#475569;line-height:1.6;margin:0 0 24px;">
+          Please find the detailed <strong>{report_name}</strong> attached as an Excel file.
+          The workbook contains a <em>Summary</em> sheet with totals by work type and a
+          <em>Time Log</em> sheet with colour-coded day-by-day entries.
+        </p>
+
+        <div style="background:#fef9ec;border:1px solid #fde68a;border-radius:8px;
+                    padding:12px 16px;margin-bottom:28px;">
+          <p style="font-size:12px;color:#92400e;margin:0;">
+            This report is generated from live Axon WBS data and is intended for internal
+            use only. Please do not forward without authorisation.
+          </p>
+        </div>
+      </div>
+
+      <!-- Footer -->
+      <div style="background:#f1f5f9;padding:16px 36px;border-top:1px solid #e2e8f0;">
+        <p style="font-size:11px;color:#94a3b8;margin:0;text-align:center;">
+          Axon WBS · by Connectome &nbsp;|&nbsp;
+          This email was automatically generated — please do not reply.
+        </p>
+      </div>
+    </div>
+    """
+
+    if not settings.MAIL_ENABLED:
+        logger.info(f"[EMAIL DISABLED] Report email to: {to} | {subject}")
+        return False
+    if not settings.BREVO_API_KEY:
+        logger.error("BREVO_API_KEY is not set — report email not sent")
+        return False
+    to = (to or "").strip()
+    if not to:
+        logger.error("send_report_email: recipient is empty")
+        return False
+    try:
+        payload = _json.dumps({
+            "sender": {"name": "Axon WBS", "email": settings.MAIL_FROM},
+            "to": [{"email": to}],
+            "subject": subject,
+            "htmlContent": body,
+            "attachment": [{"content": attachment_b64, "name": filename}],
+        }).encode("utf-8")
+        req = _urllib.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=payload,
+            headers={
+                "api-key": settings.BREVO_API_KEY,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        with _urllib.urlopen(req, timeout=30) as resp:
+            logger.info(f"Report email sent to {to}: {subject!r} (HTTP {resp.status})")
+        return True
+    except _urllib_error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace")
+        logger.error(f"Report email failed to {to!r}: HTTP {http_err.code} — {err_body}")
+        return False
+    except Exception as e:
+        logger.error(f"Report email failed to {to!r}: {type(e).__name__}: {e}")
+        return False
+
+
 def send_mailbox_link_email(
     to_list: list,
     subject: str,

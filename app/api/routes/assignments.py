@@ -36,13 +36,16 @@ class AssignmentCreate(BaseModel):
     category: Optional[str] = None
 
 class AssignmentUpdate(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    assigned_to: Optional[int] = None   # reassign to a different team member
+    team: Optional[str] = None
     status: Optional[str] = None
     priority: Optional[str] = None
     due_date: Optional[datetime] = None
     planned_start: Optional[datetime] = None
     planned_end: Optional[datetime] = None
     remarks: Optional[str] = None
-    description: Optional[str] = None
     milestone_num: Optional[int] = None
     custom_task_id: Optional[int] = None
     # Actual start/end — manual fallback for General tasks (no
