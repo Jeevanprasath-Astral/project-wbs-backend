@@ -300,7 +300,7 @@ def send_mailbox_email(
 
 
 def send_report_email(
-    to: str,
+    to,                      # str or list[str]
     report_name: str,
     period: str,
     employee_name: str,
@@ -308,6 +308,7 @@ def send_report_email(
     xlsx_bytes: bytes,
     filename: str,
     note: str = None,
+    cc=None,                 # optional str or list[str]
 ) -> bool:
     """Send an Individual Time Report as a rich HTML email with an xlsx attachment.
 
@@ -316,8 +317,10 @@ def send_report_email(
     import base64 as _b64
     attachment_b64 = _b64.b64encode(xlsx_bytes).decode("ascii")
 
+    import html as _html
     note_block = ""
     if note:
+        note = _html.escape(note)
         note_block = f"""
         <div style="background:#f0f9ff;border-left:4px solid #0ea5e9;border-radius:0 8px 8px 0;
                     padding:14px 18px;margin-bottom:24px;">
@@ -407,18 +410,29 @@ def send_report_email(
     if not settings.BREVO_API_KEY:
         logger.error("BREVO_API_KEY is not set — report email not sent")
         return False
-    to = (to or "").strip()
-    if not to:
+    def _as_list(v):
+        if not v:
+            return []
+        if isinstance(v, str):
+            v = v.replace(";", ",").split(",")
+        return [e.strip() for e in v if e and e.strip()]
+    to_list = _as_list(to)
+    cc_list = [e for e in _as_list(cc) if e.lower() not in {t.lower() for t in to_list}]
+    if not to_list:
         logger.error("send_report_email: recipient is empty")
         return False
+    to = ", ".join(to_list) + (f" | CC: {', '.join(cc_list)}" if cc_list else "")
     try:
-        payload = _json.dumps({
+        msg = {
             "sender": {"name": "Axon WBS", "email": settings.MAIL_FROM},
-            "to": [{"email": to}],
+            "to": [{"email": e} for e in to_list],
             "subject": subject,
             "htmlContent": body,
             "attachment": [{"content": attachment_b64, "name": filename}],
-        }).encode("utf-8")
+        }
+        if cc_list:
+            msg["cc"] = [{"email": e} for e in cc_list]
+        payload = _json.dumps(msg).encode("utf-8")
         req = _urllib.Request(
             "https://api.brevo.com/v3/smtp/email",
             data=payload,

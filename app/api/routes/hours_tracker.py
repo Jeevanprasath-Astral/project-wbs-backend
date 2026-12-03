@@ -51,6 +51,13 @@ def _leave_days_in_range(leave, start, end):
 
 
 # ── Core aggregation ──────────────────────────────────────────────────────────
+def _parse_ids(v) -> list:
+    """Accept '5' or '5,7,9' (multi-select employee filter) → [5, 7, 9]."""
+    if v is None or v == "":
+        return []
+    return [int(x) for x in str(v).split(",") if x.strip().isdigit()]
+
+
 def _aggregate(db, start, end, user_id=None, project_id=None):
     """
     Returns:
@@ -60,7 +67,7 @@ def _aggregate(db, start, end, user_id=None, project_id=None):
     """
     # ── Work hours ────────────────────────────────────────────────────────────
     wh_q = db.query(WorkHours).filter(WorkHours.date >= start, WorkHours.date <= end)
-    if user_id:    wh_q = wh_q.filter(WorkHours.user_id    == user_id)
+    if user_id:    wh_q = wh_q.filter(WorkHours.user_id.in_(user_id))
     if project_id: wh_q = wh_q.filter(WorkHours.project_id == project_id)
     wh_rows = wh_q.all()
 
@@ -70,7 +77,7 @@ def _aggregate(db, start, end, user_id=None, project_id=None):
         LeaveRequest.date_from <= end,
         LeaveRequest.date_to   >= start,
     )
-    if user_id: lv_q = lv_q.filter(LeaveRequest.user_id == user_id)
+    if user_id: lv_q = lv_q.filter(LeaveRequest.user_id.in_(user_id))
     leave_rows = lv_q.all()
 
     # ── Holidays (global) ─────────────────────────────────────────────────────
@@ -85,7 +92,7 @@ def _aggregate(db, start, end, user_id=None, project_id=None):
         Permission.date   >= start,
         Permission.date   <= end,
     )
-    if user_id: perm_q = perm_q.filter(Permission.user_id == user_id)
+    if user_id: perm_q = perm_q.filter(Permission.user_id.in_(user_id))
     perm_rows = perm_q.all()
 
     # ── Preload users / projects referenced above (2 queries in total) ──────
@@ -220,12 +227,13 @@ def _aggregate(db, start, end, user_id=None, project_id=None):
 def hours_tracker_summary(
     start_date:  Optional[str] = None,
     end_date:    Optional[str] = None,
-    user_id:     Optional[int] = None,
+    user_id:     Optional[str] = None,   # one id or comma-separated ids
     project_id:  Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     start, end = _resolve(start_date, end_date)
+    user_id = _parse_ids(user_id) or None
     return _aggregate(db, start, end, user_id, project_id)
 
 
@@ -286,12 +294,13 @@ def _write_row(ws, row_num, values, fill):
 def hours_tracker_export(
     start_date:  Optional[str] = None,
     end_date:    Optional[str] = None,
-    user_id:     Optional[int] = None,
+    user_id:     Optional[str] = None,   # one id or comma-separated ids
     project_id:  Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     start, end = _resolve(start_date, end_date)
+    user_id = _parse_ids(user_id) or None
     data = _aggregate(db, start, end, user_id, project_id)
     subtitle = f"Period: {start} → {end}"
 
@@ -388,18 +397,19 @@ def hours_tracker_export(
 def hours_tracker_daily(
     start_date:  Optional[str] = None,
     end_date:    Optional[str] = None,
-    user_id:     Optional[int] = None,
+    user_id:     Optional[str] = None,   # one id or comma-separated ids
     project_id:  Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Day-by-day aggregated hours for calendar heatmap visualization."""
     start, end = _resolve(start_date, end_date)
+    user_id = _parse_ids(user_id) or None
 
     # Work hours grouped by date
     wh_q = (db.query(WorkHours.date, func.sum(WorkHours.hours_spent))
             .filter(WorkHours.date >= start, WorkHours.date <= end))
-    if user_id:    wh_q = wh_q.filter(WorkHours.user_id    == user_id)
+    if user_id:    wh_q = wh_q.filter(WorkHours.user_id.in_(user_id))
     if project_id: wh_q = wh_q.filter(WorkHours.project_id == project_id)
     wh_by_date = {
         str(d): round(float(h or 0), 2)

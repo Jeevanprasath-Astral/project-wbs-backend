@@ -21,6 +21,13 @@ import io
 
 router = APIRouter(prefix="/global", tags=["Global Modules"])
 
+
+def _parse_ids(v) -> list:
+    """Accept '5' or '5,7,9' (multi-select employee filter) → [5, 7, 9]."""
+    if v is None or v == "":
+        return []
+    return [int(x) for x in str(v).split(",") if x.strip().isdigit()]
+
 # "General Task" label shown wherever a TaskAssignment has no project_id —
 # req: tasks can be assigned to a person without linking to a specific project.
 GENERAL_TASK_LABEL = "📋 General Task"
@@ -87,7 +94,7 @@ def _build_global_assignment(a: TaskAssignment, db: Session, project_map=None, u
 def global_assignments(
     project_id: Optional[int] = None,
     team: Optional[str] = None,
-    assigned_to: Optional[int] = None,
+    assigned_to: Optional[str] = None,   # one id or comma-separated ids
     status: Optional[str] = None,
     priority: Optional[str] = None,
     # Date-range filter (created_at), mirroring /global/workload so the
@@ -110,8 +117,9 @@ def global_assignments(
         q = q.filter(TaskAssignment.project_id == project_id)
     if team:
         q = q.filter(TaskAssignment.team == team)
-    if assigned_to:
-        q = q.filter(TaskAssignment.assigned_to == assigned_to)
+    _aids = _parse_ids(assigned_to)
+    if _aids:
+        q = q.filter(TaskAssignment.assigned_to.in_(_aids))
     if status:
         q = q.filter(TaskAssignment.status == status)
     if priority:
@@ -380,7 +388,7 @@ def delete_global_assignment(
 def global_deadlines(
     project_id: Optional[int] = None,
     team: Optional[str] = None,
-    assigned_to: Optional[int] = None,
+    assigned_to: Optional[str] = None,   # one id or comma-separated ids
     priority: Optional[str] = None,
     status: Optional[str] = None,
     days: int = 7,
@@ -414,8 +422,9 @@ def global_deadlines(
         ta_query = ta_query.filter(TaskAssignment.project_id == project_id)
     if team:
         ta_query = ta_query.filter(TaskAssignment.team == team)
-    if assigned_to:
-        ta_query = ta_query.filter(TaskAssignment.assigned_to == assigned_to)
+    _aids = _parse_ids(assigned_to)
+    if _aids:
+        ta_query = ta_query.filter(TaskAssignment.assigned_to.in_(_aids))
     if priority:
         ta_query = ta_query.filter(TaskAssignment.priority == priority)
     if status:

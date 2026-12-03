@@ -667,9 +667,25 @@ def individual_time_report(start_date: Optional[str] = None, end_date: Optional[
 
 
 # ── Email request model + endpoint ────────────────────────────────────────────
+import re as _re
+_EMAIL_RE = _re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+def _split_emails(raw: Optional[str]) -> list:
+    """'a@x.com, b@y.com; c@z.com' → unique, order-preserving list."""
+    if not raw:
+        return []
+    seen, out = set(), []
+    for part in _re.split(r"[,;\s]+", raw):
+        e = part.strip()
+        if e and e.lower() not in seen:
+            seen.add(e.lower()); out.append(e)
+    return out
+
 class ReportEmailRequest(BaseModel):
     report_type: str          # "individual_time" only for now
-    to_email: str
+    to_email: str                      # one or more addresses, comma/semicolon separated
+    cc_email: Optional[str] = None     # optional CC — one or more addresses, comma/semicolon separated
     start_date: Optional[str] = None
     end_date:   Optional[str] = None
     user_id:    Optional[int] = None
@@ -690,6 +706,14 @@ def send_report_via_email(
     if body.report_type != "individual_time":
         raise HTTPException(400, "Only 'individual_time' report type supports email sending currently.")
 
+    to_list = _split_emails(body.to_email)
+    cc_list = [e for e in _split_emails(body.cc_email) if e.lower() not in {t.lower() for t in to_list}]
+    bad = [e for e in to_list + cc_list if not _EMAIL_RE.match(e)]
+    if bad:
+        raise HTTPException(400, f"Invalid email address: {', '.join(bad)}")
+    if not to_list:
+        raise HTTPException(400, "Please enter at least one recipient email address.")
+
     start, end = _resolve_range(body.start_date, body.end_date)
     keys, headers = _resolve_columns("individual_time", body.columns)
 
@@ -706,8 +730,9 @@ def send_report_via_email(
     period = f"{start} to {end}"
     sender_name = current_user.name if current_user.name else current_user.email
 
-    send_report_email(
-        to=body.to_email,
+    sent = send_report_email(
+        to=to_list,
+        cc=cc_list,
         report_name="Individual Time Report",
         period=period,
         employee_name=employee_name or sender_name,
@@ -716,7 +741,12 @@ def send_report_via_email(
         filename=filename,
         note=body.note,
     )
-    return {"success": True, "message": f"Report emailed to {body.to_email}"}
+    if not sent:
+        raise HTTPException(502, "Email could not be sent. Please try again or check the mail settings.")
+    msg = f"Report emailed to {', '.join(to_list)}"
+    if cc_list:
+        msg += f" (CC: {', '.join(cc_list)})"
+    return {"success": True, "message": msg, "to": to_list, "cc": cc_list}
 
 
 # ── 2. Leave Report ────────────────────────────────────────────────────────────
